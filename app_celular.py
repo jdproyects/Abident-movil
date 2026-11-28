@@ -1,86 +1,176 @@
-import streamlit as st
-import requests
-import pandas as pd
+# -*- coding: utf-8 -*-
+"""ABIDENT Celular - Consulta de deudas por clínica y por doctor (solo lectura)."""
+import hmac
 from datetime import datetime
 
-# Configuración de la pantalla del celular
-st.set_page_config(page_title="ABIDENT Celular", page_icon="🦷", layout="centered")
+import pandas as pd
+import requests
+import streamlit as st
 
-# 👇 Pega tus llaves secretas aquí 👇
-SUPABASE_URL = "https://ougxdvnzjcuenmsedqsl.supabase.co"
-SUPABASE_KEY = "sb_publishable_9TFE3xrzyZeQ5qktNdrKSA_Uv-lyFo3"
+st.set_page_config(page_title="ABIDENT", page_icon="🦷", layout="centered")
+SIN_CLINICA = "(Sin clínica)"
 
-HEADERS = {
-    "apikey": SUPABASE_KEY,
-    "Authorization": f"Bearer {SUPABASE_KEY}",
-    "Content-Type": "application/json",
-    "Prefer": "return=representation"
-}
 
-# Diseño de la cabecera
-st.title("🦷 ABIDENT")
-st.subheader("Estado de Cuenta")
-st.markdown("---")
-
-# Función para conectarnos a tu nube
-@st.cache_data(ttl=5) # Refresca los datos cada 5 segundos
-def obtener_doctores():
+def secreto(nombre, defecto=""):
     try:
-        res = requests.get(f"{SUPABASE_URL}/rest/v1/doctores?select=id,nombre", headers=HEADERS)
-        return {d['nombre']: d['id'] for d in res.json()}
-    except:
-        return {}
+        return str(st.secrets[nombre]).strip()
+    except Exception:
+        return defecto
 
-dict_doctores = obtener_doctores()
 
-# Selector de doctores (como en una app real)
-if dict_doctores:
-    doc_nom = st.selectbox("Selecciona un Doctor:", ["-- Elige un Doctor --"] + list(dict_doctores.keys()))
-    
-    if doc_nom != "-- Elige un Doctor --":
-        doc_id = dict_doctores[doc_nom]
-        
-        # Traer órdenes y pagos de la nube
-        ord_res = requests.get(f"{SUPABASE_URL}/rest/v1/ordenes?doctor_id=eq.{doc_id}&estado=neq.ELIMINADA&select=id,fecha_ingreso,paciente,monto_total", headers=HEADERS).json()
-        pag_res = requests.get(f"{SUPABASE_URL}/rest/v1/pagos?doctor_id=eq.{doc_id}&select=id,fecha,monto", headers=HEADERS).json()
-        
-        movimientos = []
-        for o in ord_res:
-            movimientos.append({"Fecha": o.get('fecha_ingreso'), "Concepto": f"Orden #{o.get('id'):04d} - {o.get('paciente')}", "Cargo": o.get('monto_total', 0), "Abono": 0})
-        for p in pag_res:
-            movimientos.append({"Fecha": p.get('fecha'), "Concepto": f"Abono #{p.get('id'):04d}", "Cargo": 0, "Abono": p.get('monto', 0)})
-            
-        def fecha_orden(f_str):
-            try: return datetime.strptime(f_str, "%d/%m/%Y")
-            except: return datetime.min
-            
-        movimientos.sort(key=lambda x: fecha_orden(x["Fecha"]))
-        
-        saldo = 0.0
-        datos_tabla = []
-        for mov in movimientos:
-            saldo += mov["Cargo"] - mov["Abono"]
-            datos_tabla.append({
-                "Fecha": mov["Fecha"],
-                "Concepto": mov["Concepto"],
-                "Cargo": f"${mov['Cargo']:.2f}" if mov['Cargo'] > 0 else "",
-                "Abono": f"${mov['Abono']:.2f}" if mov['Abono'] > 0 else "",
-                "Saldo": f"${saldo:.2f}"
-            })
-        
-        # Mostrar Deuda Total con colores llamativos
-        st.markdown("<br>", unsafe_allow_html=True)
-        if saldo > 0:
-            st.error(f"**DEUDA TOTAL: ${saldo:.2f}**")
+URL = secreto("SUPABASE_URL").rstrip("/")
+KEY = secreto("SUPABASE_KEY")   # clave PUBLICABLE (sb_publishable_...), nunca la secreta
+PIN = secreto("PIN")
+
+if not URL or not KEY:
+    st.error("Falta configurar SUPABASE_URL y SUPABASE_KEY en los 'Secrets' de la app.")
+    st.stop()
+
+# --- Acceso con PIN (si se configuró) ---
+if PIN and not st.session_state.get("autorizado"):
+    st.title("🦷 ABIDENT")
+    pin = st.text_input("PIN de acceso", type="password")
+    if pin:
+        if hmac.compare_digest(pin, PIN):
+            st.session_state["autorizado"] = True
+            st.rerun()
         else:
-            st.success(f"**DEUDA TOTAL: ${saldo:.2f} (Al día)**")
-            
-        # Mostrar la tabla estilo estado de cuenta
-        st.markdown("### Movimientos")
-        if datos_tabla:
-            df = pd.DataFrame(datos_tabla)
-            st.dataframe(df, use_container_width=True, hide_index=True)
-        else:
-            st.info("No hay órdenes ni abonos para este doctor.")
-else:
-    st.warning("Cargando base de datos o aún no hay doctores registrados...")
+            st.error("PIN incorrecto")
+    st.stop()
+
+HEADERS = {"apikey": KEY, "Authorization": f"Bearer {KEY}"}
+
+
+def pedir(tabla, params):
+    """Lee una tabla completa (Supabase entrega máx. 1000 filas por pedido)."""
+    filas, desde = [], 0
+    while True:
+        r = requests.get(f"{URL}/rest/v1/{tabla}", params=params, timeout=15,
+                         headers={**HEADERS, "Range-Unit": "items", "Range": f"{desde}-{desde + 999}"})
+        r.raise_for_status()
+        lote = r.json()
+        filas += lote
+        if len(lote) < 1000:
+            return filas
+        desde += 1000
+
+
+@st.cache_data(ttl=30, show_spinner="Cargando datos...")
+def cargar():
+    doctores = pedir("doctores", {"select": "id,nombre,clinica", "order": "nombre"})
+    ordenes = pedir("ordenes", {"select": "id,doctor_id,paciente,fecha_ingreso,monto_total,estado",
+                                "estado": "neq.ELIMINADA"})
+    pagos = pedir("pagos", {"select": "id,doctor_id,fecha,monto,metodo"})
+    return doctores, ordenes, pagos
+
+
+def fecha_dt(texto):
+    try:
+        return datetime.strptime(texto, "%d/%m/%Y")
+    except (ValueError, TypeError):
+        return datetime.min
+
+
+def dinero(v):
+    return f"${v:,.2f}"
+
+
+st.title("🦷 ABIDENT")
+st.caption("Estado de cuenta")
+if st.button("🔄 Actualizar datos"):
+    st.cache_data.clear()
+    st.rerun()
+
+try:
+    doctores, ordenes, pagos = cargar()
+except Exception:
+    st.error("No se pudo leer la nube. Verifique la conexión y la configuración.")
+    st.stop()
+
+if not doctores:
+    st.info("Aún no hay doctores registrados.")
+    st.stop()
+
+nombre_de = {d["id"]: d["nombre"] for d in doctores}
+clinica_de = {d["id"]: (d.get("clinica") or "").strip() or SIN_CLINICA for d in doctores}
+
+cargos, abonos = {}, {}
+for o in ordenes:
+    cargos[o["doctor_id"]] = cargos.get(o["doctor_id"], 0.0) + float(o.get("monto_total") or 0)
+for p in pagos:
+    abonos[p["doctor_id"]] = abonos.get(p["doctor_id"], 0.0) + float(p.get("monto") or 0)
+
+
+def estado_cuenta(ids, con_doctor):
+    """Muestra el estado de cuenta de uno o varios doctores."""
+    movs = []
+    for o in ordenes:
+        if o["doctor_id"] in ids:
+            concepto = f"Orden #{int(o['id']):04d} - {o.get('paciente') or ''}"
+            if con_doctor:
+                concepto += f" ({nombre_de.get(o['doctor_id'], '')})"
+            movs.append({"Fecha": o.get("fecha_ingreso"), "Concepto": concepto,
+                         "Cargo": float(o.get("monto_total") or 0), "Abono": 0.0})
+    for p in pagos:
+        if p["doctor_id"] in ids:
+            concepto = f"Pago ({p.get('metodo') or ''})"
+            if con_doctor:
+                concepto += f" ({nombre_de.get(p['doctor_id'], '')})"
+            movs.append({"Fecha": p.get("fecha"), "Concepto": concepto,
+                         "Cargo": 0.0, "Abono": float(p.get("monto") or 0)})
+    movs.sort(key=lambda m: fecha_dt(m["Fecha"]))
+
+    saldo, tabla = 0.0, []
+    for m in movs:
+        saldo += m["Cargo"] - m["Abono"]
+        tabla.append({"Fecha": m["Fecha"], "Concepto": m["Concepto"],
+                      "Cargo": dinero(m["Cargo"]) if m["Cargo"] > 0 else "",
+                      "Abono": dinero(m["Abono"]) if m["Abono"] > 0 else "",
+                      "Saldo": dinero(saldo)})
+    if saldo > 0.004:
+        st.error(f"**DEUDA: {dinero(saldo)}**")
+    else:
+        st.success(f"**Al día** (saldo {dinero(saldo)})")
+    st.markdown("### Movimientos")
+    if tabla:
+        st.dataframe(pd.DataFrame(tabla), hide_index=True)
+    else:
+        st.info("No hay órdenes ni pagos.")
+
+
+tab_res, tab_cli, tab_doc = st.tabs(["📋 Resumen", "🏥 Por clínica", "👨‍⚕️ Por doctor"])
+
+with tab_res:
+    agrupar = st.radio("Agrupar por:", ["Clínica", "Doctor"], horizontal=True)
+    grupos = {}
+    for d in doctores:
+        clave = clinica_de[d["id"]] if agrupar == "Clínica" else d["nombre"]
+        g = grupos.setdefault(clave, [0.0, 0.0])
+        g[0] += cargos.get(d["id"], 0.0)
+        g[1] += abonos.get(d["id"], 0.0)
+    filas = [{agrupar: k, "Cargos": c, "Pagos": a, "Deuda": c - a} for k, (c, a) in grupos.items()]
+    df = pd.DataFrame(filas).sort_values("Deuda", ascending=False)
+    st.metric("Deuda total", dinero(df["Deuda"].sum()))
+    con_deuda = df[df["Deuda"].abs() > 0.004].copy()
+    if con_deuda.empty:
+        st.success("Todo está al día.")
+    else:
+        for col in ("Cargos", "Pagos", "Deuda"):
+            con_deuda[col] = con_deuda[col].map(dinero)
+        st.dataframe(con_deuda, hide_index=True)
+
+with tab_cli:
+    clinicas = sorted(set(clinica_de.values()), key=str.lower)
+    elegida = st.selectbox("Clínica:", ["-- Elige una clínica --"] + clinicas)
+    if elegida != "-- Elige una clínica --":
+        ids = {i for i, c in clinica_de.items() if c == elegida}
+        st.caption("Doctores: " + ", ".join(sorted(nombre_de[i] for i in ids)))
+        estado_cuenta(ids, con_doctor=True)
+
+with tab_doc:
+    por_nombre = {d["nombre"]: d["id"] for d in doctores}
+    elegido = st.selectbox("Doctor:", ["-- Elige un doctor --"] + list(por_nombre))
+    if elegido != "-- Elige un doctor --":
+        did = por_nombre[elegido]
+        st.caption(f"Clínica: {clinica_de[did]}")
+        estado_cuenta({did}, con_doctor=False)
