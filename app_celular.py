@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """ABIDENT Celular - Consulta de deudas por clínica y por doctor (solo lectura)."""
 import hmac
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+from urllib.parse import quote
 
 import pandas as pd
 import requests
@@ -75,6 +76,28 @@ def dinero(v):
     return f"${v:,.2f}"
 
 
+def hoy():
+    """Fecha actual en Venezuela (UTC-4), aunque el servidor esté en otra zona horaria."""
+    return datetime.now(timezone(timedelta(hours=-4)))
+
+
+def mensaje_whatsapp(titulo, movs, saldo):
+    """Texto del estado de cuenta, listo para enviar por WhatsApp."""
+    lineas = ["*ABIDENT - Laboratorio Dental*",
+              f"Estado de cuenta: {titulo}",
+              f"Fecha: {hoy():%d/%m/%Y}", ""]
+    if movs:
+        lineas.append("Últimos movimientos:")
+    for m in movs[-10:]:
+        if m["Cargo"] > 0:
+            lineas.append(f"• {m['Fecha']} - {m['Concepto']}: {dinero(m['Cargo'])}")
+        else:
+            lineas.append(f"• {m['Fecha']} - {m['Concepto']}: -{dinero(m['Abono'])}")
+    lineas.append("")
+    lineas.append(f"*DEUDA TOTAL: {dinero(saldo)}*" if saldo > 0.004 else "*Cuenta al día ✅*")
+    return "\n".join(lineas)
+
+
 st.title("🦷 ABIDENT")
 st.caption("Estado de cuenta")
 if st.button("🔄 Actualizar datos"):
@@ -101,7 +124,7 @@ for p in pagos:
     abonos[p["doctor_id"]] = abonos.get(p["doctor_id"], 0.0) + float(p.get("monto") or 0)
 
 
-def estado_cuenta(ids, con_doctor):
+def estado_cuenta(ids, con_doctor, titulo):
     """Muestra el estado de cuenta de uno o varios doctores."""
     movs = []
     for o in ordenes:
@@ -131,6 +154,8 @@ def estado_cuenta(ids, con_doctor):
         st.error(f"**DEUDA: {dinero(saldo)}**")
     else:
         st.success(f"**Al día** (saldo {dinero(saldo)})")
+    st.link_button("📲 Enviar por WhatsApp",
+                   "https://wa.me/?text=" + quote(mensaje_whatsapp(titulo, movs, saldo)))
     st.markdown("### Movimientos")
     if tabla:
         st.dataframe(pd.DataFrame(tabla), hide_index=True)
@@ -165,7 +190,7 @@ with tab_cli:
     if elegida != "-- Elige una clínica --":
         ids = {i for i, c in clinica_de.items() if c == elegida}
         st.caption("Doctores: " + ", ".join(sorted(nombre_de[i] for i in ids)))
-        estado_cuenta(ids, con_doctor=True)
+        estado_cuenta(ids, con_doctor=True, titulo=f"Clínica {elegida}")
 
 with tab_doc:
     por_nombre = {d["nombre"]: d["id"] for d in doctores}
@@ -173,4 +198,4 @@ with tab_doc:
     if elegido != "-- Elige un doctor --":
         did = por_nombre[elegido]
         st.caption(f"Clínica: {clinica_de[did]}")
-        estado_cuenta({did}, con_doctor=False)
+        estado_cuenta({did}, con_doctor=False, titulo=elegido)
